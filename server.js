@@ -3,14 +3,20 @@ import express from "express";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { exchangeCodeForTokens, hasTokens } from "./lib/tokenStore.js";
+import {
+  exchangeCodeForTokens,
+  hasTokens,
+  usesPersistentStorage,
+} from "./lib/tokenStore.js";
+import { createState, isValidState, safeEqual } from "./lib/security.js";
+import { registerCatalogTools } from "./lib/catalog.js";
 import * as meli from "./lib/meliClient.js";
 
 const {
   CLIENT_ID,
   REDIRECT_URI,
   PORT = 3000,
-  MCP_SHARED_SECRET, // opcional: token simple para proteger el endpoint /mcp
+  MCP_SHARED_SECRET, // obligatorio: clave que protege la cuenta
 } = process.env;
 
 // ---------------------------------------------------------------------------
@@ -242,6 +248,8 @@ function buildMcpServer() {
     }
   );
 
+  registerCatalogTools(server);
+
   return server;
 }
 
@@ -255,44 +263,74 @@ app.use(express.json());
 // Salud del servicio (útil para el hosting)
 app.get("/", (_req, res) => res.send("Servidor MCP de Mercado Libre corriendo."));
 
-// Paso 1: te manda a loguearte y autorizar la app en Mercado Libre
-app.get("/auth/login", (_req, res) => {
-  const url = `https://auth.mercadolibre.com.ar/authorization?response_type=code&client_id=${CLIENT_ID}&redirect_uri=${encodeURIComponent(
-    REDIRECT_URI
-  )}`;
-  res.redirect(url);
+// Sin clave configurada no se expone nada: estas rutas controlan la cuenta.
+function requireSecret(req, res, next) {
+  if (!MCP_SHARED_SECRET) {
+    return res
+      .status(503)
+      .json({ error: "Falta configurar MCP_SHARED_SECRET en el servidor." });
+  }
+  const bearer = (req.headers["authorization"] || "").replace(/^Bearer /, "");
+  const provided = req.params.clave || req.query.clave || bearer;
+  if (typeof provided === "string" && safeEqual(provided, MCP_SHARED_SECRET)) {
+    return next();
+  }
+  return res.status(401).json({ error: "unauthorized" });
+}
+
+// Paso 1: /auth/login?clave=TU_CLAVE te manda a autorizar la app
+app.get("/auth/login", requireSecret, (_req, res) => {
+  const params = new URLSearchParams({
+    response_type: "code",
+    client_id: CLIENT_ID,
+    redirect_uri: REDIRECT_URI,
+    state: createState(MCP_SHARED_SECRET),
+  });
+  res.set("Referrer-Policy", "no-referrer");
+  res.redirect(`https://auth.mercadolibre.com.ar/authorization?${params}`);
 });
 
 // Paso 2: Mercado Libre redirige acá con ?code=... — lo canjeamos por tokens
 app.get("/auth/callback", async (req, res) => {
-  const { code, error } = req.query;
-  if (error) return res.status(400).send(`Error de autorización: ${error}`);
-  if (!code) return res.status(400).send("Falta el parámetro 'code'.");
+  const { code, error, state } = req.query;
+  res.type("text/plain");
+  if (!MCP_SHARED_SECRET || !isValidState(MCP_SHARED_SECRET, state)) {
+    return res
+      .status(400)
+      .send("El enlace venció o no es válido. Empezá de nuevo desde /auth/login.");
+  }
+  if (error) return res.status(400).send("Mercado Libre no autorizó la app.");
+  if (typeof code !== "string") {
+    return res.status(400).send("Falta el parámetro 'code'.");
+  }
 
   try {
     await exchangeCodeForTokens({ code });
     res.send(
-      "✅ ¡Listo! La app quedó autorizada y los tokens se guardaron. Ya podés cerrar esta pestaña y usar el conector desde Claude."
+      usesPersistentStorage()
+        ? "✅ ¡Listo! La cuenta quedó autorizada y guardada. Ya podés cerrar esta pestaña."
+        : "⚠️ La cuenta quedó autorizada, pero sin base de datos: se va a perder cuando el servidor se apague."
     );
   } catch (err) {
-    res.status(500).send(`Error al obtener el token: ${err.message}`);
+    res.status(500).send(`Error al autorizar: ${err.message}`);
   }
 });
 
-app.get("/auth/status", (_req, res) => {
-  res.json({ authorized: hasTokens() });
+app.get("/auth/status", requireSecret, async (_req, res) => {
+  try {
+    res.json({
+      authorized: await hasTokens(),
+      persistent: usesPersistentStorage(),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-// Middleware opcional de protección simple para /mcp con un secreto compartido
-function checkSharedSecret(req, res, next) {
-  if (!MCP_SHARED_SECRET) return next(); // sin protección si no se configuró
-  const header = req.headers["authorization"];
-  if (header === `Bearer ${MCP_SHARED_SECRET}`) return next();
-  return res.status(401).json({ error: "unauthorized" });
-}
-
 // Endpoint MCP (modo stateless: una instancia de server+transport por request)
-app.post("/mcp", checkSharedSecret, async (req, res) => {
+// Claude no permite cargar encabezados propios, por eso la clave va en la URL:
+// https://TU-SERVIDOR/mcp/TU_CLAVE
+app.post(["/mcp", "/mcp/:clave"], requireSecret, async (req, res) => {
   try {
     const server = buildMcpServer();
     const transport = new StreamableHTTPServerTransport({
@@ -318,7 +356,6 @@ app.post("/mcp", checkSharedSecret, async (req, res) => {
 
 app.listen(PORT, () => {
   console.log(`Servidor MCP escuchando en el puerto ${PORT}`);
-  console.log(`- Autorizar app:  /auth/login`);
-  console.log(`- Estado auth:    /auth/status`);
-  console.log(`- Endpoint MCP:   /mcp`);
+  if (!MCP_SHARED_SECRET) console.warn("FALTA MCP_SHARED_SECRET: el servidor no va a responder.");
+  if (!usesPersistentStorage()) console.warn("Sin Upstash: la autorización se pierde al reiniciar.");
 });
